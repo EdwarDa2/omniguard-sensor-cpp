@@ -15,6 +15,7 @@ add_executable(omniguard-sensor
     src/classifier.cpp
     src/traffic_metrics.cpp
     src/redis_publisher.cpp
+    src/http_publisher.cpp
 )
 
 target_include_directories(omniguard-sensor PRIVATE
