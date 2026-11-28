@@ -32,6 +32,9 @@ core.*
 .env
 .env.*
 !.env.example
+*.key
+*.pem
+*.crt
 
 # --- IDEs y herramientas ---
 .vscode/
