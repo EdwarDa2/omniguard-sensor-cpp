@@ -15,6 +15,12 @@ struct HttpHistoryPoint {
     uint64_t outbound = 0;
 };
 
+struct ListeningPortInfo {
+    uint16_t port = 0;
+    std::string local_address;
+    std::string protocol = "TCP";
+};
+
 class HttpPublisher {
 public:
     HttpPublisher(std::string base_url, std::string auth_token, std::string sensor_id = "");
@@ -25,7 +31,10 @@ public:
 
     bool publish(const PacketInfo& pkt);
     bool flush();
-    bool publish_metrics(const TrafficMetricsSnapshot& metrics, const std::string& sensor_status = "ACTIVE", int open_ports = 0);
+    bool publish_metrics(const TrafficMetricsSnapshot& metrics,
+                         const std::string& sensor_status = "ACTIVE",
+                         int open_ports = 0,
+                         const std::vector<ListeningPortInfo>& open_ports_list = {});
 
     static std::string to_json(const PacketInfo& pkt);
 

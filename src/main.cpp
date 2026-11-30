@@ -17,7 +17,7 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <io.h>
-#include <set>
+#include <map>
 #define OMNIGUARD_ISATTY _isatty
 #define OMNIGUARD_STDOUT_FILENO _fileno(stdout)
 #else
@@ -56,31 +56,44 @@ BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
 }
 #endif
 
-int audit_local_listening_ports() {
+std::vector<ListeningPortInfo> audit_local_listening_ports() {
+    std::vector<ListeningPortInfo> ports;
 #ifdef _WIN32
     DWORD dwSize = 0;
     GetExtendedTcpTable(nullptr, &dwSize, TRUE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
-    if (dwSize == 0) return 0;
+    if (dwSize == 0) return ports;
 
     std::vector<BYTE> buffer(dwSize);
     auto pTable = reinterpret_cast<PMIB_TCPTABLE_OWNER_PID>(buffer.data());
 
     if (GetExtendedTcpTable(pTable, &dwSize, TRUE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR) {
-        std::set<uint16_t> distinct_listening_ports;
+        std::map<uint16_t, std::string> distinct_ports;
         for (DWORD i = 0; i < pTable->dwNumEntries; ++i) {
             if (pTable->table[i].dwState == MIB_TCP_STATE_LISTEN) {
                 uint16_t port = ntohs(static_cast<u_short>(pTable->table[i].dwLocalPort));
                 if (port > 0) {
-                    distinct_listening_ports.insert(port);
+                    uint32_t raw_ip = pTable->table[i].dwLocalAddr;
+                    char ip_buf[16];
+                    std::snprintf(ip_buf, sizeof(ip_buf), "%u.%u.%u.%u",
+                                  raw_ip & 0xFF,
+                                  (raw_ip >> 8) & 0xFF,
+                                  (raw_ip >> 16) & 0xFF,
+                                  (raw_ip >> 24) & 0xFF);
+                    std::string addr(ip_buf);
+                    auto it = distinct_ports.find(port);
+                    if (it == distinct_ports.end() || addr == "0.0.0.0") {
+                        distinct_ports[port] = addr;
+                    }
                 }
             }
         }
-        return static_cast<int>(distinct_listening_ports.size());
+        ports.reserve(distinct_ports.size());
+        for (const auto& [port, addr] : distinct_ports) {
+            ports.push_back(ListeningPortInfo{port, addr, "TCP"});
+        }
     }
-    return 0;
-#else
-    return 0;
 #endif
+    return ports;
 }
 
 std::string env_or(const char* name, const std::string& def) {
@@ -162,8 +175,8 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 
-    const int initial_open_ports = audit_local_listening_ports();
-    std::cout << "[AUDITORÍA] Puertos locales activos en escucha (LISTENING): " << initial_open_ports << "\n"
+    const auto initial_ports = audit_local_listening_ports();
+    std::cout << "[AUDITORÍA] Puertos locales activos en escucha (LISTENING): " << initial_ports.size() << "\n"
               << "[SENSOR] Interfaz activa: " << capture.interface_name() << "\n"
               << "[SENSOR] Capturando tráfico y transmitiendo a la nube...\n"
               << "[SENSOR] Presiona Ctrl+C para detener.\n\n";
@@ -177,8 +190,9 @@ int main(int argc, char** argv) {
         // Burst inicial t=0s para sincronización instantánea con el SOC Dashboard
         {
             TrafficMetricsSnapshot initial_snap{0, 0.0, 0, 0};
-            const int open_ports = audit_local_listening_ports();
-            if (!publisher.publish_metrics(initial_snap, "ACTIVE", open_ports)) {
+            const auto ports = audit_local_listening_ports();
+            const int open_ports = static_cast<int>(ports.size());
+            if (!publisher.publish_metrics(initial_snap, "ACTIVE", open_ports, ports)) {
                 if (++failed == 1)
                     std::fprintf(stderr, "[TELEMETRÍA] Advertencia: Fallo en burst inicial t=0s\n");
             } else {
@@ -199,9 +213,10 @@ int main(int argc, char** argv) {
             const bool is_paused = g_paused.load();
             const std::string status = is_paused ? "PAUSED" : "ACTIVE";
             TrafficMetricsSnapshot snap = is_paused ? TrafficMetricsSnapshot{0, 0.0, 0, 0} : metrics.snapshot(elapsed);
-            const int open_ports = audit_local_listening_ports();
+            const auto ports = audit_local_listening_ports();
+            const int open_ports = static_cast<int>(ports.size());
 
-            if (!publisher.publish_metrics(snap, status, open_ports)) {
+            if (!publisher.publish_metrics(snap, status, open_ports, ports)) {
                 if (++failed == 1 || failed % 20 == 0)
                     std::fprintf(stderr, "[TELEMETRÍA] Advertencia: No se pudo enviar métricas (intentos fallidos: %llu)\n", failed);
             }

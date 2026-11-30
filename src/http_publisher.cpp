@@ -150,7 +150,10 @@ bool HttpPublisher::flush() {
     return send_post("/events", batch_json.str());
 }
 
-bool HttpPublisher::publish_metrics(const TrafficMetricsSnapshot& metrics, const std::string& sensor_status, int open_ports) {
+bool HttpPublisher::publish_metrics(const TrafficMetricsSnapshot& metrics,
+                                    const std::string& sensor_status,
+                                    int open_ports,
+                                    const std::vector<ListeningPortInfo>& open_ports_list) {
     std::lock_guard<std::mutex> lock(mutex_);
     std::ostringstream json;
     json << std::fixed << std::setprecision(6)
@@ -160,6 +163,14 @@ bool HttpPublisher::publish_metrics(const TrafficMetricsSnapshot& metrics, const
          << ",\"inbound\":" << metrics.inbound
          << ",\"outbound\":" << metrics.outbound
          << ",\"open_ports\":" << open_ports
+         << ",\"open_ports_list\":[";
+    for (size_t i = 0; i < open_ports_list.size(); ++i) {
+        if (i > 0) json << ",";
+        json << "{\"port\":" << open_ports_list[i].port
+             << ",\"address\":\"" << json_escape(open_ports_list[i].local_address) << "\""
+             << ",\"protocol\":\"" << json_escape(open_ports_list[i].protocol) << "\"}";
+    }
+    json << "]"
          << ",\"sensor_id\":\"" << json_escape(sensor_id_) << "\""
          << "}";
     const std::string payload = json.str();
