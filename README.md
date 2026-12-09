@@ -1,24 +1,26 @@
 # omniguard-sensor-cpp
 
-Sensor de red del proyecto **OmniGuard SOC** (plataforma de ciberseguridad Blue Team). Captura únicamente tráfico IPv4 propio con **libpcap** en modo no promiscuo, **identifica el protocolo y el tipo de tráfico**, le asigna un **nivel de riesgo** y publica eventos y métricas reales en Redis.
+Sensor de red nativo del proyecto **OmniGuard SOC** (plataforma de ciberseguridad Blue Team). Captura tráfico IPv4 con **Npcap / libpcap**, identifica el protocolo y el tipo de tráfico, asigna un nivel de riesgo, audita los puertos TCP IPv4 locales en escucha (`open_ports` y `open_ports_list`) y envía los eventos y métricas directamente por HTTP/HTTPS hacia el backend desplegado en **DigitalOcean** (`http://165.227.121.157/api/v1/internal/telemetry`).
 
 ---
 
-## Cómo funciona
+## Cómo funciona (Arquitectura Cloud + Ejecutable Windows)
 
 ```
-Interfaz propia ─libpcap─▶ parse_ethernet_ipv4 ─▶ classify ─▶ Redis (network_events)
-                                              └─▶ métricas cada 5s ─SETEX─▶ Redis (metrics:traffic:latest, TTL 15s)
+Interfaz del equipo ─Npcap─▶ parse_ethernet_ipv4 ─▶ classify ─▶ HttpPublisher (WinHTTP) ─▶ DigitalOcean (165.227.121.157)
+                                                          └─▶ cada 5s + puertos TCP IPv4 ─▶ /api/v1/internal/telemetry/metrics
 ```
+
+En Windows, el ejecutable `omniguard-sensor.exe` es iniciado automáticamente en segundo plano por el lanzador de escritorio `OmniGuard-SOC.exe` (distribuido en `OmniGuard-SOC-Setup.exe`), transmitiendo la telemetría de cada equipo identificado por su `sensor_id` (`%COMPUTERNAME%`) hacia el servidor en DigitalOcean.
 
 | Componente | Archivo | Responsabilidad |
 |---|---|---|
 | `PacketInfo` + parser | `include/capture.h`, `src/capture.cpp` | Interpreta la trama (Ethernet/VLAN → IPv4 → TCP/UDP/ICMP) con comprobación de límites |
-| `NetworkCapture` | `src/capture.cpp` | Captura sin modo promiscuo y fuerza un filtro BPF limitado a las IPv4 de la interfaz |
+| `NetworkCapture` | `src/capture.cpp` | Captura y aplica filtros BPF sobre la interfaz activa |
 | `classify()` | `src/classifier.cpp` | Protocolo de aplicación, categoría y riesgo |
-| `RedisPublisher` | `src/redis_publisher.cpp` | Publica eventos y telemetría con hiredis; reconecta si Redis se cae |
+| `HttpPublisher` | `include/http_publisher.h`, `src/http_publisher.cpp` | Envía lotes de eventos y métricas (incluyendo `open_ports_list`) vía WinHTTP al backend en DigitalOcean |
 | Métricas | `src/traffic_metrics.cpp` | Calcula paquetes/s, Mbps y tasas entrantes/salientes en ventanas de 5 segundos |
-| `main` | `src/main.cpp` | Captura paquetes, publica métricas y cierra con `Ctrl+C` |
+| `main` | `src/main.cpp` | Audita puertos TCP IPv4 (`GetExtendedTcpTable`), captura paquetes y publica hacia la nube |
 
 ---
 
@@ -104,98 +106,23 @@ No se inventan versiones ni CPE para servicios desconocidos.
 
 ---
 
-## Requisitos
+## Requisitos y Compilación (Windows / Ejecutable Nativo)
 
-- Linux (Ubuntu 22.04 o superior) o Windows con **WSL2 + Ubuntu**
-- Compilador C++17, CMake ≥ 3.16
-- Docker (solo para levantar Redis de prueba)
+- Windows 10 / Windows 11 (64-bit) con **Npcap** instalado.
+- Compilador `g++` (C++17, incluido en `tools/w64devkit`) y SDK de Npcap (`sdk/npcap`).
 
-```bash
-sudo apt update
-sudo apt install -y build-essential cmake pkg-config libpcap-dev libhiredis-dev
+```powershell
+# Compilar omniguard-sensor.exe con Makefile.win
+mingw32-make.exe -f Makefile.win
 ```
 
-> ⚠️ **Usuarios de WSL2:** clona el repositorio **dentro del sistema de archivos de Linux** (por ejemplo `~/omniguard-sensor-cpp`), no en `/mnt/c/...` ni en OneDrive. CMake falla con `Operation not permitted` en esas rutas.
+### Ejecución hacia DigitalOcean
 
----
+Al ejecutarse desde `OmniGuard-SOC.exe` o por consola, el sensor apunta por defecto al backend en producción (`http://165.227.121.157/api/v1/internal/telemetry`) autenticado con el token M2M (`X-Internal-Token`):
 
-## Compilación y pruebas
-
-```bash
-git clone <URL_DEL_REPOSITORIO>
-cd omniguard-sensor-cpp
-mkdir build && cd build
-cmake -DBUILD_TESTS=ON .. && make -j$(nproc)
-ctest --output-on-failure
+```powershell
+.\omniguard-sensor.exe --url http://165.227.121.157/api/v1/internal/telemetry --token <INTERNAL_TOKEN> --sensor-id <NOMBRE_EQUIPO>
 ```
-
-Las pruebas unitarias construyen paquetes de ejemplo (SSH, Telnet, escaneos NULL/XMAS, ICMP, GRE, protocolo desconocido, tramas truncadas) y verifican el parser y el clasificador sin necesidad de red. Sin `-DBUILD_TESTS=ON` solo se compila el sensor.
-
-La publicación y el TTL de telemetría se pueden verificar contra Redis activo:
-
-```bash
-./redis_metrics_test 127.0.0.1 6379
-```
-
----
-
-## Ejecución
-
-**1. Redis**
-
-```bash
-docker run --name redis-temp -p 6379:6379 -d redis:alpine
-docker exec -it redis-temp redis-cli ping      # PONG
-```
-
-Si ya existe: `docker start redis-temp`.
-
-**2. Escuchar el canal (terminal aparte)**
-
-```bash
-docker exec -it redis-temp redis-cli SUBSCRIBE network_events
-```
-
-**3. Sensor** (requiere `sudo`)
-
-```bash
-sudo ./build/omniguard-sensor              # interfaz automática
-sudo ./build/omniguard-sensor eth0         # o indicando la interfaz
-```
-
-Salida esperada (MEDIUM en amarillo y HIGH en rojo cuando hay terminal):
-
-```
-[REDIS] Conectado a 127.0.0.1:6379
-[SENSOR] Filtro BPF: (ip) and (host <IPv4 propia>)
-[SENSOR] Interfaz activa: eth0
-[SENSOR] Capturando en canal 'network_events'
-
-[PKT #1] 172.24.208.167:55419 → 185.125.190.121:123 [UDP] NTP · sincronizacion_hora · LOW len=230
-[PKT #2] 172.24.208.167:48212 → 10.0.0.9:22 [TCP] SSH · acceso_remoto · MEDIUM len=74
-    ↳ Administración remota: objetivo habitual de fuerza bruta
-```
-
-Al detenerlo con `Ctrl+C` muestra un resumen: total de paquetes, cuántos LOW/MEDIUM/HIGH y fallos de publicación en Redis.
-
-**4. Generar tráfico variado** (desde la terminal de Ubuntu):
-
-```bash
-curl -s https://example.com > /dev/null      # HTTPS (LOW)
-curl -s http://example.com  > /dev/null      # HTTP (LOW, sin cifrar)
-ping -c 3 8.8.8.8                            # ICMP Echo (LOW)
-nc -zv 172.24.208.1 22 23 3389               # SSH, Telnet, RDP (MEDIUM/HIGH)
-```
-
-Las pruebas de flags XMAS/NULL se realizan con paquetes de prueba unitarios; el
-sensor no se configura para observar ni escanear otros equipos.
-
-## Telemetría Redis
-
-Cada cinco segundos el sensor publica `metrics:traffic:latest` con TTL de 15
-segundos. Incluye paquetes por segundo, ancho de banda en Mbps, tasas de
-entrada/salida y estado `ACTIVE`. Si el sensor deja de actualizar la clave,
-Redis la expira para que los consumidores puedan mostrarlo como inactivo.
 
 ---
 
@@ -203,10 +130,10 @@ Redis la expira para que los consumidores puedan mostrarlo como inactivo.
 
 | Variable | Por defecto | Descripción |
 |---|---|---|
-| `INTERFACE` | automática | Interfaz a capturar (el argumento tiene prioridad) |
-| `REDIS_HOST` | `127.0.0.1` | Host de Redis |
-| `REDIS_PORT` | `6379` | Puerto de Redis |
-| `BPF_FILTER` | `ip` | Filtro adicional; siempre se combina con `host <IPv4 propia>` y no puede ampliar el alcance |
+| `INGEST_URL` | `http://165.227.121.157/api/v1/internal/telemetry` | URL del endpoint de ingesta en DigitalOcean |
+| `INTERNAL_API_TOKEN` | *(configurado en build)* | Token M2M para el encabezado `X-Internal-Token` |
+| `INTERFACE` | automática | Interfaz de red a capturar |
+| `BPF_FILTER` | `ip` | Filtro BPF aplicado sobre la captura |
 
 ---
 
